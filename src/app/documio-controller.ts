@@ -1,4 +1,6 @@
 // @ts-nocheck
+import { detectSensitiveData, normalizeDetectionSource } from "../services/pii-detector";
+// DOCUMIO_REGEX_PATCH_V012
 
 export function initializeDocumio(): void {
   const $ = (id) => document.getElementById(id);
@@ -27,19 +29,6 @@ export function initializeDocumio(): void {
       const dynamicColorStyle = document.createElement("style");
       dynamicColorStyle.id = "dynamic-label-colors";
       document.head.appendChild(dynamicColorStyle);
-      const sensitiveRules = [
-        // Modalità conservativa: solo pattern con formato forte e/o checksum.
-        // Non rileva nomi, indirizzi, telefoni, date o parole comuni: riduce molto i falsi positivi.
-        {type:"email", label:"email", priority:120, regex:/\b[A-Z0-9.!#$%&'*+\/?^_`{|}~-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/gi, validate:validateEmail},
-        {type:"codfisc", label:"cod fisc", priority:118, regex:/(^|[^A-Z0-9])[A-Z]{6}[0-9LMNPQRSTUV]{2}[A-EHLMPRST][0-9LMNPQRSTUV]{2}[A-Z][0-9LMNPQRSTUV]{3}[A-Z](?![A-Z0-9])/gi, group:0, clean:cleanFiscalCodeMatch, validate:validateItalianFiscalCode},
-        {type:"iban", label:"iban", priority:116, regex:/(^|[^A-Z0-9])((?:IT\s?\d{2}\s?[A-Z](?:[\s-]?\d){10}(?:[\s-]?[A-Z0-9]){12})|(?:[A-Z]{2}\d{2}[A-Z0-9]{11,30}))(?![A-Z0-9])/gi, group:2, clean:cleanIbanMatch, validate:validateIban},
-        {type:"piva", label:"p iva", priority:114, regex:/(?:\bp\.?\s*iva\b|partita\s+iva|\bvat\b)\s*[:=]?\s*(?:IT\s*)?(\d{11})/gi, group:1, validate:validateItalianVat},
-        {type:"piva", label:"p iva", priority:113, regex:/\bIT\s?\d{11}\b/gi, validate:validateItalianVat},
-        {type:"carta", label:"carta", priority:112, regex:/\b(?:\d[ -]*?){13,19}\b/g, validate:validatePaymentCard},
-        {type:"ip", label:"ip", priority:108, regex:/\b(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b/g},
-        {type:"mac", label:"mac", priority:106, regex:/\b(?:[0-9A-F]{2}[:-]){5}[0-9A-F]{2}\b/gi},
-        {type:"url", label:"url", priority:104, regex:/\b(?:https?:\/\/|www\.)[^\s<>"']+/gi, clean:cleanTrailingPunctuation, validate:validateUrl}
-      ];
       const blockTags = new Set("ADDRESS ARTICLE ASIDE BLOCKQUOTE BR DD DIV DL DT FIELDSET FIGCAPTION FIGURE FOOTER FORM H1 H2 H3 H4 H5 H6 HEADER HR LI MAIN NAV OL P PRE SECTION TABLE TBODY TD TFOOT TH THEAD TR UL".split(" "));
       const normalizeText = (text) => text.replace(/\u00A0/g," ").replace(/\s+/g," ").trim();
       const normalizeKey = (text) => normalizeText(text).toLocaleLowerCase("it-IT");
@@ -54,80 +43,6 @@ export function initializeDocumio(): void {
       const wait = (ms=0) => new Promise((resolve) => setTimeout(resolve, ms));
       const nextFrame = () => new Promise((resolve) => requestAnimationFrame(resolve));
 
-      function cleanTrailingPunctuation(value){
-        return value.replace(/[\s.,;:!?\)\]\}]+$/g, "").trim();
-      }
-      function cleanFiscalCodeMatch(value){
-        return String(value || "")
-          .toUpperCase()
-          .replace(/^[^A-Z0-9]+|[^A-Z0-9]+$/g, "")
-          .trim();
-      }
-      function cleanIbanMatch(value){
-        return String(value || "")
-          .toUpperCase()
-          .replace(/^[^A-Z0-9]+|[^A-Z0-9]+$/g, "")
-          .replace(/[\s.,;:!?\)\]\}]+$/g, "")
-          .trim();
-      }
-      function luhnCheck(value){
-        const digits = value.replace(/\D/g, "");
-        if (digits.length < 13) return false;
-        let sum = 0, doubleDigit = false;
-        for (let i = digits.length - 1; i >= 0; i--) {
-          let n = Number(digits[i]);
-          if (doubleDigit) { n *= 2; if (n > 9) n -= 9; }
-          sum += n;
-          doubleDigit = !doubleDigit;
-        }
-        return sum % 10 === 0;
-      }
-      function validateEmail(value){
-        const email = cleanTrailingPunctuation(String(value || "")).toLowerCase();
-        if (email.length > 254 || !/^[^@\s]{1,64}@[^@\s]{1,253}$/.test(email)) return false;
-        const [local, domain] = email.split("@");
-        if (!local || !domain || domain.includes("..")) return false;
-        return domain.split(".").every((part) => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(part)) && /[a-z]{2,}$/.test(domain);
-      }
-      function validateItalianFiscalCode(value){
-        // Controllo conservativo sul formato del codice fiscale.
-        // Non blocchiamo il match se il carattere di controllo è sbagliato:
-        // in anonimizzazione conta che il testo abbia la forma di un CF.
-        const code = String(value || "").toUpperCase().replace(/[\s-]/g, "");
-        return /^[A-Z]{6}[0-9LMNPQRSTUV]{2}[A-EHLMPRST][0-9LMNPQRSTUV]{2}[A-Z][0-9LMNPQRSTUV]{3}[A-Z]$/.test(code);
-      }
-      function validateIban(value){
-        // Controllo formale IBAN: paese + 2 cifre di controllo + corpo alfanumerico.
-        // Non applichiamo MOD97 perché anche un IBAN scritto male va anonimizzato
-        // se rispetta la struttura apparente di un IBAN.
-        const iban = String(value || "").replace(/[\s-]/g, "").toUpperCase();
-        if (!/^[A-Z]{2}\d{2}[A-Z0-9]{11,30}$/.test(iban) || iban.length < 15 || iban.length > 34) return false;
-        if (/^IT/.test(iban)) return /^IT\d{2}[A-Z]\d{10}[A-Z0-9]{12}$/.test(iban);
-        return true;
-      }
-      function validateItalianVat(value){
-        const digits = String(value || "").replace(/\D/g, "");
-        if (!/^\d{11}$/.test(digits) || /^0{11}$/.test(digits)) return false;
-        let sum = 0;
-        for (let i = 0; i < 10; i++) {
-          let n = Number(digits[i]);
-          if (i % 2 === 1) { n *= 2; if (n > 9) n -= 9; }
-          sum += n;
-        }
-        return ((10 - (sum % 10)) % 10) === Number(digits[10]);
-      }
-      function validatePaymentCard(value){
-        const digits = String(value || "").replace(/\D/g, "");
-        return /^\d{13,19}$/.test(digits) && !/^(\d)\1+$/.test(digits) && luhnCheck(digits);
-      }
-      function validateUrl(value){
-        let url = cleanTrailingPunctuation(String(value || ""));
-        if (/^www\./i.test(url)) url = `https://${url}`;
-        try {
-          const parsed = new URL(url);
-          return ["http:","https:"].includes(parsed.protocol) && /\.[a-z]{2,}$/i.test(parsed.hostname);
-        } catch { return false; }
-      }
       function safeColorKey(key){
         return String(key || "green").replace(/[^a-z0-9_-]/gi, "-") || "green";
       }
@@ -219,54 +134,10 @@ export function initializeDocumio(): void {
       function getTextForDetection(){
         return (els.editor.innerText || els.editor.textContent || "").replace(/\u00A0/g, " ").trim();
       }
-      function detectionValueFromMatch(match, rule){
-        const full = match[0] || "";
-        let value = rule.group ? (match[rule.group] || "") : full;
-        if (!value) return null;
-        const rawValue = value;
-        if (rule.clean) value = rule.clean(value);
-        else value = value.trim();
-        if (!value) return null;
-
-        let relativeStart = full.indexOf(rawValue);
-        if (relativeStart < 0) relativeStart = full.toLowerCase().indexOf(rawValue.toLowerCase());
-        if (relativeStart < 0) {
-          const compactRaw = rawValue.replace(/[^A-Z0-9]/gi, "");
-          const compactValue = value.replace(/[^A-Z0-9]/gi, "");
-          const lead = rawValue.search(/[A-Z0-9]/i);
-          relativeStart = compactRaw === compactValue && lead > 0 ? lead : 0;
-        }
-
-        const leadingTrim = (rawValue.match(/^[^A-Z0-9]+/i)?.[0].length || 0);
-        if (relativeStart === 0 && leadingTrim && full.slice(0, leadingTrim) === rawValue.slice(0, leadingTrim)) relativeStart = leadingTrim;
-
-        const start = match.index + relativeStart;
-        return { value, start, end:start + value.length };
-      }
-      function collectDetections(text){
-        const found = [];
-        sensitiveRules.forEach((rule) => {
-          rule.regex.lastIndex = 0;
-          let match;
-          while ((match = rule.regex.exec(text)) !== null) {
-            const item = detectionValueFromMatch(match, rule);
-            if (!item) continue;
-            if (rule.validate && !rule.validate(item.value)) continue;
-            found.push({ ...item, type:rule.type, label:rule.label, priority:rule.priority });
-            if (match[0] === "") rule.regex.lastIndex++;
-          }
-        });
-
-        const accepted = [];
-        found.sort((a,b) => b.priority - a.priority || (b.end-b.start) - (a.end-a.start) || a.start - b.start);
-        found.forEach((item) => {
-          const overlaps = accepted.some((used) => item.start < used.end && item.end > used.start);
-          if (!overlaps) accepted.push(item);
-        });
-        accepted.sort((a,b) => a.start - b.start || b.priority - a.priority);
-        return accepted;
-      }
-      function pickAutoColor(index, randomize){
+      function collectDetections(text){ return detectSensitiveData(text); }
+function normalizeSource(source){ return normalizeDetectionSource(source); }
+function displaySourceLabel(source){ return normalizeSource(source); }
+function pickAutoColor(index, randomize){
         if (!randomize) return "green";
         const offset = state.colorOffset || 0;
         return colorAt(index + offset).key;
@@ -292,54 +163,46 @@ export function initializeDocumio(): void {
         setFooterButton("copy");
       }
       function applyAutomaticDetections({randomizeColors=false}={}){
-        const text = getTextForDetection();
-        const detections = collectDetections(text);
-        if (!detections.length) {
-          renderHistory();
-          updateCopyButton();
-          return 0;
-        }
-
-        if (state.originalHtml === null) state.originalHtml = els.editor.innerHTML;
-        const nextByType = new Map();
-        const seen = new Set();
-        const unique = [];
-
-        state.changes.forEach(({to}) => {
-          const match = /^(.+?)_(\d+)$/.exec(normalizeText(to || ""));
-          if (!match) return;
-          const label = match[1];
-          const index = Number(match[2]) || 0;
-          nextByType.set(label, Math.max(nextByType.get(label) || 0, index));
-        });
-
-        detections.forEach((item) => {
-          const key = `${item.type}:${normalizeKey(item.value)}`;
-          if (seen.has(key)) return;
-          seen.add(key);
-          let next = (nextByType.get(item.label) || 0) + 1;
-          while (state.used.has(normalizeKey(`${item.label}_${next}`))) next++;
-          nextByType.set(item.label, next);
-          unique.push({ ...item, replacement:`${item.label}_${next}` });
-        });
-
-        unique
-          .slice()
-          .sort((a,b) => normalizeText(b.value).length - normalizeText(a.value).length || b.priority - a.priority)
-          .forEach((item,index) => {
-            const changeId = `change-${Date.now()}-${Math.random().toString(36).slice(2)}`;
-            const color = pickAutoColor(index, randomizeColors);
-            const count = replaceOccurrences(item.value, item.replacement, changeId, color);
-            if (!count) return;
-            state.changes.push({id:changeId, from:item.value, to:item.replacement, count, color});
-            state.used.add(normalizeKey(item.replacement));
-          });
-
-        renderHistory({scrollToEnd:true});
-        updateCopyButton();
-        return state.changes.length;
-      }
-      async function runAutomaticAnalysis(options={}){
+  const text = getTextForDetection();
+  const detections = collectDetections(text);
+  if (!detections.length) { renderHistory(); updateCopyButton(); return 0; }
+  if (state.originalHtml === null) state.originalHtml = els.editor.innerHTML;
+  const nextByType = new Map();
+  const seen = new Set();
+  const unique = [];
+  state.changes.forEach(({to}) => {
+    const match = /^(.+?)_(\d+)$/.exec(normalizeText(to || ""));
+    if (!match) return;
+    const label = match[1];
+    const index = Number(match[2]) || 0;
+    nextByType.set(label, Math.max(nextByType.get(label) || 0, index));
+  });
+  detections.forEach((item) => {
+    const key = `${item.type}:${normalizeKey(item.value)}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    let next = (nextByType.get(item.label) || 0) + 1;
+    while (state.used.has(normalizeKey(`${item.label}_${next}`))) next++;
+    nextByType.set(item.label, next);
+    unique.push({ ...item, replacement:`${item.label}_${next}` });
+  });
+  unique
+    .slice()
+    .sort((a,b) => normalizeText(b.value).length - normalizeText(a.value).length || b.priority - a.priority)
+    .forEach((item,index) => {
+      const changeId = `change-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+      const color = pickAutoColor(index, randomizeColors);
+      const source = normalizeSource(item.source || "regex");
+      const count = replaceOccurrences(item.value, item.replacement, changeId, color, source);
+      if (!count) return;
+      state.changes.push({id:changeId,from:item.value,to:item.replacement,count,color,source});
+      state.used.add(normalizeKey(item.replacement));
+    });
+  renderHistory({scrollToEnd:true});
+  updateCopyButton();
+  return state.changes.length;
+}
+async function runAutomaticAnalysis(options={}){
         const preserveManual = options?.preserveManual === true;
         if (state.aiMode || state.finalMode || state.autoAnalyzing) return;
         if (!getTextForDetection()) return showTooltip("Incolla prima un testo da analizzare.");
@@ -365,7 +228,7 @@ export function initializeDocumio(): void {
         state.analysisDone = true;
         state.reviewMode = "auto";
         showAnalysisOverlay(false);
-        if (count <= before) showTooltip("Nessun dato verificabile rilevato dalle regex conservative.");
+        if (count <= before) showTooltip("Nessun dato sensibile rilevato dalle regex.");
       }
 
       function resizeTextarea(input, maxHeight=140){
@@ -680,34 +543,34 @@ export function initializeDocumio(): void {
         const offset = point.node?.nodeValue?.length || 0;
         return {node:point.node,start:offset,end:offset};
       }
-      function setupReplacementMark(mark,{changeId,color="green",original="",replacement=""}){
-        removeColorClasses(mark);
-        mark.className = `replaced ${colorClass(color)}`;
-        mark.setAttribute("contenteditable", "false");
-        mark.title = original ? `Originale: ${original}` : "";
-        mark.setAttribute("aria-label", original ? `${replacement || mark.textContent}. Originale: ${original}` : `${replacement || mark.textContent}`);
-        Object.assign(mark.dataset,{changeId,color:ensureColorClass(color),original,replacement});
-        return mark;
-      }
-
-      function replaceOccurrences(term,replacement,changeId,color="green"){
-        unwrapMarks("mark.selection");
-        const {matches} = findMatches(term);
-        matches.slice().reverse().forEach(({start,end}) => {
-          const range = document.createRange();
-          const a = resolve(start), b = resolve(end);
-          range.setStart(a.node,a.start);
-          range.setEnd(b.node,b.end);
-          const mark = document.createElement("mark");
-          setupReplacementMark(mark,{changeId,color,original:term,replacement});
-          mark.textContent = replacement;
-          range.extractContents();
-          range.insertNode(mark);
-          range.detach();
-        });
-        return matches.length;
-      }
-      function colorMenu(changeId){
+      function setupReplacementMark(mark,{changeId,color="green",original="",replacement="",source="manuale"}){
+  const sourceLabel = displaySourceLabel(source);
+  removeColorClasses(mark);
+  mark.className = `replaced ${colorClass(color)}`;
+  mark.setAttribute("contenteditable", "false");
+  mark.title = original ? `Originale: ${original} · Fonte: ${sourceLabel}` : `Fonte: ${sourceLabel}`;
+  mark.setAttribute("aria-label", original ? `${replacement || mark.textContent}. Originale: ${original}. Fonte: ${sourceLabel}` : `${replacement || mark.textContent}. Fonte: ${sourceLabel}`);
+  Object.assign(mark.dataset,{changeId,color:ensureColorClass(color),original,replacement,source:sourceLabel});
+  return mark;
+}
+function replaceOccurrences(term,replacement,changeId,color="green",source="manuale"){
+  unwrapMarks("mark.selection");
+  const {matches} = findMatches(term);
+  matches.slice().reverse().forEach(({start,end}) => {
+    const range = document.createRange();
+    const a = resolve(start), b = resolve(end);
+    range.setStart(a.node,a.start);
+    range.setEnd(b.node,b.end);
+    const mark = document.createElement("mark");
+    setupReplacementMark(mark,{changeId,color,original:term,replacement,source});
+    mark.textContent = replacement;
+    range.extractContents();
+    range.insertNode(mark);
+    range.detach();
+  });
+  return matches.length;
+}
+function colorMenu(changeId){
         const menu = document.createElement("span");
         menu.className = "color-menu";
         colorOptions().forEach(({key,label}) => {
@@ -889,12 +752,7 @@ export function initializeDocumio(): void {
             range.setEnd(b.node,b.end);
 
             const mark = document.createElement("mark");
-            setupReplacementMark(mark,{
-              changeId: change.id,
-              color: change.color || "green",
-              original: change.from,
-              replacement: change.to
-            });
+            setupReplacementMark(mark,{ changeId:change.id, color:change.color || "green", original:change.from, replacement:change.to, source:normalizeSource(change.source) });
 
             mark.appendChild(range.extractContents());
             range.insertNode(mark);
@@ -981,14 +839,15 @@ export function initializeDocumio(): void {
         renderHistory();
         updateCopyButton();
       }
-      function makeWordTag(text,className,color=""){
-        const tag = document.createElement("span");
-        tag.className = className;
-        if (color) tag.classList.add(colorClass(color));
-        tag.textContent = text;
-        return tag;
-      }
-      function makeArrow(className=""){
+      function makeWordTag(text,className,color="",source=""){
+  const tag = document.createElement("span");
+  tag.className = className;
+  if (color) tag.classList.add(colorClass(color));
+  if (source) tag.dataset.source = displaySourceLabel(source);
+  tag.textContent = text;
+  return tag;
+}
+function makeArrow(className=""){
         const arrow = document.createElement("div");
         arrow.className = `arrow${className ? " " + className : ""}`;
         return arrow;
@@ -1004,7 +863,7 @@ export function initializeDocumio(): void {
           return;
         }
         const frag = document.createDocumentFragment();
-        state.changes.forEach(({id,from,to,count,color="green"}) => {
+        state.changes.forEach(({id,from,to,count,color="green",source="manuale"}) => {
           const item = document.createElement("div");
           item.className = "history-item";
 
@@ -1016,7 +875,7 @@ export function initializeDocumio(): void {
             countEl.textContent = count;
 
             const originalA = makeWordTag(from,"history-word history-original step-b");
-            const modifiedA = makeWordTag(to,"history-word step-a",color);
+            const modifiedA = makeWordTag(to,"history-word step-a",color,source);
             const arrowA = makeArrow("arrow-a");
             arrowA.setAttribute("aria-hidden","true");
 
@@ -1024,7 +883,7 @@ export function initializeDocumio(): void {
               summary.append(modifiedA,arrowA,originalA,countEl);
             } else {
               const originalB = makeWordTag(from,"history-word history-original step-c");
-              const modifiedB = makeWordTag(to,"history-word step-d",color);
+              const modifiedB = makeWordTag(to,"history-word step-d",color,source);
               const arrowB = makeArrow("arrow-b");
               arrowB.setAttribute("aria-hidden","true");
               summary.append(modifiedA,arrowA,originalA,originalB,arrowB,modifiedB,countEl);
@@ -1047,7 +906,7 @@ export function initializeDocumio(): void {
           toCell.className = "history-cell history-replacement-cell";
           counter.className = "history-count";
           counter.textContent = count;
-          const fromTag = makeWordTag(from,"history-word history-original"), toTag = makeWordTag(to,"history-word",color), picker = document.createElement("span"), trigger = document.createElement("button");
+          const fromTag = makeWordTag(from,"history-word history-original"), toTag = makeWordTag(to,"history-word",color,source), picker = document.createElement("span"), trigger = document.createElement("button");
           picker.className = "color-picker";
           trigger.type = "button";
           trigger.className = `color-trigger ${colorClass(color)}`;
@@ -1213,7 +1072,7 @@ export function initializeDocumio(): void {
         const color = els.showColors.checked ? pickAutoColor(state.changes.length, true) : "green";
         const count = replaceOccurrences(state.term,replacement,changeId,color);
         if (!count) return;
-        state.changes.push({id:changeId,from:state.term,to:replacement,count,color});
+        state.changes.push({id:changeId,from:state.term,to:replacement,count,color,source:"manuale"});
         state.used.add(key);
         els.replaceInput.value = "";
         resizeInput();

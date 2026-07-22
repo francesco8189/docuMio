@@ -1,6 +1,6 @@
 // @ts-nocheck
 import { detectSensitiveData, normalizeDetectionSource } from "../services/pii-detector";
-// DOCUMIO_REGEX_PATCH_V012
+// DOCUMIO_REGEX_PATCH_V014
 
 export function initializeDocumio(): void {
   const $ = (id) => document.getElementById(id);
@@ -98,6 +98,64 @@ export function initializeDocumio(): void {
       }
       baseColors.forEach(({key}) => ensureColorClass(key));
 
+      // Colore stabile e distinto per ogni classe PII rilevata automaticamente.
+      // Le classi oltre la palette base ricevono gradazioni generate, sempre univoche.
+      const automaticClassOrder = [
+        "persona", "email", "pec", "data", "data_nascita", "città", "località",
+        "indirizzo", "telefono", "importo", "codice_fiscale", "partita_iva", "iban", "carta",
+        "documento", "targa", "azienda", "cap", "account", "credenziale", "token",
+        "ip", "mac", "url", "uuid", "coordinate", "bic_swift",
+      ];
+      const automaticClassColors = new Map(
+        automaticClassOrder.map((label,index) => [normalizeKey(label), colorAt(index).key]),
+      );
+      const automaticClassRank = new Map(
+        automaticClassOrder.map((label,index) => [normalizeKey(label), index]),
+      );
+      function categoryForChange(change){
+        const explicit = normalizeText(change?.category || "");
+        if (explicit) return explicit;
+        const replacement = normalizeText(change?.to || "");
+        return replacement.replace(/_\d+$/u, "") || "altro";
+      }
+      function orderedHistoryChanges(){
+        const rows = state.changes.map((change,index) => ({
+          change,
+          index,
+          category:categoryForChange(change),
+          position:Number.isFinite(change?.firstIndex) ? change.firstIndex : Number.MAX_SAFE_INTEGER,
+        }));
+        const unknownCategoryOrder = new Map();
+        rows.forEach(({category,index}) => {
+          const key = normalizeKey(category);
+          if (!automaticClassRank.has(key) && !unknownCategoryOrder.has(key)) {
+            unknownCategoryOrder.set(key,index);
+          }
+        });
+        return rows
+          .sort((left,right) => {
+            const leftKey = normalizeKey(left.category);
+            const rightKey = normalizeKey(right.category);
+            const leftRank = automaticClassRank.has(leftKey)
+              ? automaticClassRank.get(leftKey)
+              : automaticClassOrder.length + (unknownCategoryOrder.get(leftKey) || 0);
+            const rightRank = automaticClassRank.has(rightKey)
+              ? automaticClassRank.get(rightKey)
+              : automaticClassOrder.length + (unknownCategoryOrder.get(rightKey) || 0);
+            return leftRank - rightRank
+              || left.position - right.position
+              || left.index - right.index;
+          })
+          .map(({change}) => change);
+      }
+      function colorForAutomaticClass(item){
+        const key = normalizeKey(item?.label || item?.type || "dato");
+        if (!automaticClassColors.has(key)) {
+          automaticClassColors.set(key, colorAt(automaticClassColors.size).key);
+        }
+        return automaticClassColors.get(key);
+      }
+
       function manualPanelEnabled(){
         return state.analysisDone && !state.aiMode && !state.finalMode && !state.autoAnalyzing;
       }
@@ -184,18 +242,34 @@ function pickAutoColor(index, randomize){
     let next = (nextByType.get(item.label) || 0) + 1;
     while (state.used.has(normalizeKey(`${item.label}_${next}`))) next++;
     nextByType.set(item.label, next);
-    unique.push({ ...item, replacement:`${item.label}_${next}` });
+    unique.push({
+      ...item,
+      replacement:`${item.label}_${next}`,
+      category:item.label,
+      firstIndex:item.start,
+      detectionOrder:unique.length,
+    });
   });
   unique
     .slice()
     .sort((a,b) => normalizeText(b.value).length - normalizeText(a.value).length || b.priority - a.priority)
     .forEach((item,index) => {
       const changeId = `change-${Date.now()}-${Math.random().toString(36).slice(2)}`;
-      const color = pickAutoColor(index, randomizeColors);
+      const color = colorForAutomaticClass(item);
       const source = normalizeSource(item.source || "regex");
       const count = replaceOccurrences(item.value, item.replacement, changeId, color, source);
       if (!count) return;
-      state.changes.push({id:changeId,from:item.value,to:item.replacement,count,color,source});
+      state.changes.push({
+        id:changeId,
+        from:item.value,
+        to:item.replacement,
+        count,
+        color,
+        source,
+        category:item.category || item.label,
+        firstIndex:item.firstIndex,
+        detectionOrder:item.detectionOrder,
+      });
       state.used.add(normalizeKey(item.replacement));
     });
   renderHistory({scrollToEnd:true});
@@ -548,8 +622,15 @@ async function runAutomaticAnalysis(options={}){
   removeColorClasses(mark);
   mark.className = `replaced ${colorClass(color)}`;
   mark.setAttribute("contenteditable", "false");
-  mark.title = original ? `Originale: ${original} · Fonte: ${sourceLabel}` : `Fonte: ${sourceLabel}`;
-  mark.setAttribute("aria-label", original ? `${replacement || mark.textContent}. Originale: ${original}. Fonte: ${sourceLabel}` : `${replacement || mark.textContent}. Fonte: ${sourceLabel}`);
+  mark.title = original
+    ? `Clicca per ripristinare: ${original} · Fonte: ${sourceLabel}`
+    : `Fonte: ${sourceLabel}`;
+  mark.setAttribute(
+    "aria-label",
+    original
+      ? `${replacement || mark.textContent}. Clicca per ripristinare il valore originale ${original}. Fonte: ${sourceLabel}`
+      : `${replacement || mark.textContent}. Fonte: ${sourceLabel}`,
+  );
   Object.assign(mark.dataset,{changeId,color:ensureColorClass(color),original,replacement,source:sourceLabel});
   return mark;
 }
@@ -839,6 +920,33 @@ function colorMenu(changeId){
         renderHistory();
         updateCopyButton();
       }
+      function restoreSingleMark(mark){
+        if (!mark || !els.editor.contains(mark)) return;
+        const changeId = mark.dataset.changeId || "";
+        const change = state.changes.find((item) => item.id === changeId);
+        const original = mark.dataset.original || change?.from || "";
+        if (!original) return;
+
+        clearSingleMode();
+        hideLabelTooltip();
+        unwrapMarks("mark.selection");
+        mark.replaceWith(document.createTextNode(original));
+        els.editor.normalize();
+
+        if (change) {
+          const remaining = els.editor.querySelectorAll(
+            `mark.replaced[data-change-id="${CSS.escape(changeId)}"]`,
+          ).length;
+          if (remaining > 0) change.count = remaining;
+          else state.changes = state.changes.filter((item) => item.id !== changeId);
+        }
+
+        recomputeUsed();
+        setSelectionState();
+        renderHistory();
+        updateCopyButton();
+      }
+
       function makeWordTag(text,className,color="",source=""){
   const tag = document.createElement("span");
   tag.className = className;
@@ -863,7 +971,7 @@ function makeArrow(className=""){
           return;
         }
         const frag = document.createDocumentFragment();
-        state.changes.forEach(({id,from,to,count,color="green",source="manuale"}) => {
+        orderedHistoryChanges().forEach(({id,from,to,count,color="green",source="manuale"}) => {
           const item = document.createElement("div");
           item.className = "history-item";
 
@@ -956,7 +1064,7 @@ function makeArrow(className=""){
         els.labelTooltip.innerHTML = "";
         const title = document.createElement("span");
         title.className = "label-tooltip-title";
-        title.textContent = "Valore originale";
+        title.textContent = "Valore originale · clicca per ripristinare";
         const value = document.createElement("span");
         value.className = "label-tooltip-value";
         value.textContent = original;
@@ -1025,6 +1133,15 @@ function makeArrow(className=""){
         clearSingleMode();
         requestAnimationFrame(() => window.getSelection()?.removeAllRanges());
       }
+      function restoreClickedReplacement(event){
+        const mark = event.target.closest?.("mark.replaced");
+        if (!mark || !els.editor.contains(mark)) return;
+        event.preventDefault();
+        event.stopPropagation();
+        requestAnimationFrame(() => window.getSelection()?.removeAllRanges());
+        restoreSingleMark(mark);
+      }
+
       function handleSelection(){
         if (!manualPanelEnabled()) return;
         const selection = getSelectionInEditor();
@@ -1070,9 +1187,23 @@ function makeArrow(className=""){
         }
         const changeId = `change-${Date.now()}-${Math.random().toString(36).slice(2)}`;
         const color = els.showColors.checked ? pickAutoColor(state.changes.length, true) : "green";
+        const currentText = getTextForDetection();
+        const firstIndex = currentText
+          .toLocaleLowerCase("it-IT")
+          .indexOf(state.term.toLocaleLowerCase("it-IT"));
         const count = replaceOccurrences(state.term,replacement,changeId,color);
         if (!count) return;
-        state.changes.push({id:changeId,from:state.term,to:replacement,count,color,source:"manuale"});
+        state.changes.push({
+          id:changeId,
+          from:state.term,
+          to:replacement,
+          count,
+          color,
+          source:"manuale",
+          category:replacement.replace(/_\d+$/u, "") || "manuale",
+          firstIndex:firstIndex >= 0 ? firstIndex : Number.MAX_SAFE_INTEGER,
+          detectionOrder:state.changes.length,
+        });
         state.used.add(key);
         els.replaceInput.value = "";
         resizeInput();
@@ -1255,7 +1386,7 @@ function makeArrow(className=""){
       els.historyList.addEventListener("mousemove", handleArrowTooltipMove);
       els.historyList.addEventListener("mouseout", handleArrowTooltipOut);
       els.editor.addEventListener("mousedown", blockReplacedSelection);
-      els.editor.addEventListener("click", blockReplacedSelection);
+      els.editor.addEventListener("click", restoreClickedReplacement);
       els.editor.addEventListener("mouseup", () => manualPanelEnabled() && setTimeout(handleSelection,0));
       els.editor.addEventListener("keyup", (event) => manualPanelEnabled() && (event.key === "Shift" || event.key.startsWith("Arrow")) && setTimeout(handleSelection,0));
       els.editor.addEventListener("beforeinput", (event) => {
